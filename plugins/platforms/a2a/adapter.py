@@ -662,10 +662,15 @@ class A2AAdapter(BasePlatformAdapter):
             original_id = self._note_forwarded_input(input_id, task_id)
             logged = protocol.find_logged_input(context_id, input_id) if original_id is None else None
             if original_id or logged:
+                duplicate_in_this_process = original_id is not None
                 original_id = original_id or str(logged.get("task_id"))
                 original = self.tasks.get(original_id, *self._scope_for_agent(agent), owner)
                 if original:
                     return protocol.TaskStore.to_task(original), None
+                if duplicate_in_this_process:
+                    # The first request has reserved this id but has not yet inserted its Task.
+                    # Return the same id while that admission completes; never create a second one.
+                    return protocol.build_task(original_id, context_id, protocol.STATE_SUBMITTED), None
                 # TaskStore is process-local. Rehydrate a completed result from the durable log;
                 # otherwise expose an unknown terminal outcome and never execute the input again.
                 reply_entry = next((entry for entry in protocol.load_conversation(context_id, limit=0)
