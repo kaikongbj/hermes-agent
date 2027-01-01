@@ -324,7 +324,7 @@ class A2AAdapter(BasePlatformAdapter):
         # Request ownership outlives reply Futures and also covers synchronous profile forwards.
         self._active_tasks: set[str] = set()
         # Admission ids this process already forwarded; a resend of one is a retry, not a new turn.
-        self._forwarded_inputs: OrderedDict[str, None] = OrderedDict()
+        self._forwarded_inputs: OrderedDict[str, str] = OrderedDict()
         # contextId -> owner key, so two clients naming one new contextId cannot both be admitted
         # before either one's stamp reaches the conversation log.
         self._context_owners: OrderedDict[str, str] = OrderedDict()
@@ -533,15 +533,17 @@ class A2AAdapter(BasePlatformAdapter):
 
     _MAX_FORWARDED_INPUTS = 1000
 
-    def _note_forwarded_input(self, input_id: str) -> bool:
-        """Record a forwarded admission id; True when this process already sent it (a retry)."""
+    def _note_forwarded_input(self, input_id: str, task_id: str) -> Optional[str]:
+        """Atomically claim an admission id, returning its original task id on duplicate."""
         with self._pending_lock:
-            seen = input_id in self._forwarded_inputs
-            self._forwarded_inputs[input_id] = None
-            self._forwarded_inputs.move_to_end(input_id)
+            existing = self._forwarded_inputs.get(input_id)
+            if existing:
+                self._forwarded_inputs.move_to_end(input_id)
+                return existing
+            self._forwarded_inputs[input_id] = task_id
             while len(self._forwarded_inputs) > self._MAX_FORWARDED_INPUTS:
                 self._forwarded_inputs.popitem(last=False)
-        return seen
+        return None
 
     def _forget_forwarded_input(self, input_id: Optional[str]) -> None:
         """Drop a fresh id a pre-admission guard refused, so its resend is refused again."""
@@ -633,7 +635,8 @@ class A2AAdapter(BasePlatformAdapter):
         agent = agent or self._agents[""]
         text = protocol.extract_text(params)
         forwarded = not agent.get("local", True)
-        message_id = protocol.extract_message_id(params) if forwarded else ""
+        # messageId is the A2A admission key for every route, including local/default.
+        message_id = protocol.extract_message_id(params)
         context_id = protocol.extract_context_id(params)
         owner = self._security_context.owner_key(peer)
         if not context_id:
@@ -651,20 +654,35 @@ class A2AAdapter(BasePlatformAdapter):
         if refusal:
             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
-        # A retry after a timeout must find its accepted work, not queue a second turn.
-        input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\0{message_id}".encode()).hexdigest()
+        # Resolve retries to the original Task on every route, rather than dispatching another turn.
+        input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\\0{message_id}".encode()).hexdigest()
                     if message_id else None)
-        # The process LRU answers concurrent resends atomically; the durable context log answers
-        # one whose id the LRU evicted or a restart forgot.
-        retry = input_id is not None and (self._note_forwarded_input(input_id)
-                                          or protocol.logged_input(context_id, input_id))
         task_id = protocol.new_task_id()
-        # The owner answers a resend from the accepted admission; it is not another turn of the loop.
-        turn = 0 if retry else self._turns.track(context_id)
+        if input_id:
+            original_id = self._note_forwarded_input(input_id, task_id)
+            logged = protocol.find_logged_input(context_id, input_id) if original_id is None else None
+            if original_id or logged:
+                original_id = original_id or str(logged.get("task_id"))
+                original = self.tasks.get(original_id, *self._scope_for_agent(agent), owner)
+                if original:
+                    return protocol.TaskStore.to_task(original), None
+                # TaskStore is process-local. Rehydrate a completed result from the durable log;
+                # otherwise expose an unknown terminal outcome and never execute the input again.
+                reply_entry = next((entry for entry in protocol.load_conversation(context_id, limit=0)
+                                    if entry.get("role") == "agent" and entry.get("task_id") == original_id), None)
+                self.tasks.create(original_id, context_id, peer, *self._scope_for_agent(agent),
+                                  input_id=input_id, owner=owner)
+                if reply_entry is not None:
+                    self.tasks.complete(original_id, protocol.STATE_COMPLETED, str(reply_entry.get("text") or ""))
+                else:
+                    self.tasks.complete(original_id, protocol.STATE_FAILED,
+                                        "[previously accepted; outcome unknown after restart; not re-executed]")
+                return protocol.TaskStore.to_task(self.tasks.get(original_id, *self._scope_for_agent(agent), owner)), None
+        turn = self._turns.track(context_id)
         max_turns = protocol.max_pingpong_turns()
         rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent),
-                                input_id=(input_id or task_id) if forwarded else "", owner=owner)
-        if not retry and turn > max_turns:
+                                input_id=input_id or task_id, owner=owner)
+        if turn > max_turns:
             self._forget_forwarded_input(input_id)
         if turn > max_turns:
             protocol.metrics.anti_loop_triggers += 1
@@ -673,9 +691,8 @@ class A2AAdapter(BasePlatformAdapter):
                                   f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
         framed = security.wrap_inbound(peer, text)
         security.audit("inbound", peer, task_id, text)
-        if not retry:
-            protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
-            protocol.metrics.inbound_total += 1
+        protocol.persist_message(context_id, "user", text, task_id, input_id=input_id or "")
+        protocol.metrics.inbound_total += 1
         self._register_inline_push(task_id, params, agent=agent, peer=peer)
         if forwarded:
             self._activate_task(task_id)
