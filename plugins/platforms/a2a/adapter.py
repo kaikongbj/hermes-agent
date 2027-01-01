@@ -655,7 +655,7 @@ class A2AAdapter(BasePlatformAdapter):
             rec = self.tasks.create(protocol.new_task_id(), context_id, peer, *self._scope_for_agent(agent), owner=owner)
             return self._end_task(rec, protocol.STATE_REJECTED, refusal)
         # Resolve retries to the original Task on every route, rather than dispatching another turn.
-        input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\\0{message_id}".encode()).hexdigest()
+        input_id = ("a2a-msg:" + hashlib.sha256(f"{context_id}\0{message_id}".encode()).hexdigest()
                     if message_id else None)
         task_id = protocol.new_task_id()
         if input_id:
@@ -663,6 +663,11 @@ class A2AAdapter(BasePlatformAdapter):
             logged = protocol.find_logged_input(context_id, input_id) if original_id is None else None
             if original_id or logged:
                 duplicate_in_this_process = original_id is not None
+                if logged is not None and original_id is None:
+                    original_id = str(logged.get("task_id"))
+                    with self._pending_lock:
+                        self._forwarded_inputs[input_id] = original_id
+                        self._forwarded_inputs.move_to_end(input_id)
                 original_id = original_id or str(logged.get("task_id"))
                 original = self.tasks.get(original_id, *self._scope_for_agent(agent), owner)
                 if original:
