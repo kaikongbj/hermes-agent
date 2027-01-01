@@ -539,10 +539,17 @@ def context_owner(context_id: str) -> Optional[str]:
     return None
 
 
+def find_logged_input(context_id: str, input_id: str) -> Optional[dict]:
+    """Return the original user admission for an input id, including its task id."""
+    for entry in load_conversation(context_id, limit=0):
+        if entry.get("role") == "user" and entry.get("input_id") == input_id and entry.get("task_id"):
+            return dict(entry)
+    return None
+
+
 def logged_input(context_id: str, input_id: str) -> bool:
-    """True when the context's durable log already holds the forwarded input ``input_id``."""
-    # limit=0 slices out[-0:], i.e. every entry.
-    return any(entry.get("input_id") == input_id for entry in load_conversation(context_id, limit=0))
+    """True when the context's durable log already holds the input ``input_id``."""
+    return find_logged_input(context_id, input_id) is not None
 
 
 def _log_entries(context_id: str) -> list[dict]:
